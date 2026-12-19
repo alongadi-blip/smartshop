@@ -930,7 +930,7 @@
     </button>
     <div class="voice-status" id="voiceStatus">לחץ על המיקרופון ודבר</div>
     <div class="voice-transcript" id="voiceTranscript"></div>
-    <div class="voice-hint" id="voiceHint">למשל: "חלב, 2 לחם, קילו עגבניות וביצים"</div>
+    <div class="voice-hint" id="voiceHint">אמרו "פסיק" בין מוצרים, למשל: "נייר סופג פסיק 2 לחם פסיק קילו עגבניות"</div>
     <div class="voice-chips" id="voiceChips"></div>
     <div class="modal-actions">
       <button class="btn btn-ghost" onclick="closeVoice()">ביטול</button>
@@ -1203,7 +1203,7 @@
         <div class="help-sec-title">➕ הוספת מוצרים</div>
         <div class="help-item"><span class="help-icon">➕</span><div><b>הוספה ידנית</b> — הכפתור הירוק (+) בפינת המסך. מזינים שם מוצר, ואם רוצים גם קטגוריה, כמות והערה.</div></div>
         <div class="help-item"><span class="help-icon">🔍</span><div><b>חיפוש מהיר</b> — לוחצים על 🔍 ומקלידים. לחיצה על הצעה מוסיפה את המוצר, ו-Enter מוסיף טקסט חופשי.</div></div>
-        <div class="help-item"><span class="help-icon">🎤</span><div><b>הקראה</b> — לוחצים על המיקרופון בכותרת ואומרים למשל: "חלב, 2 לחם, קילו עגבניות". הכפתור מופיע רק בדפדפנים שתומכים בזיהוי דיבור.</div></div>
+        <div class="help-item"><span class="help-icon">🎤</span><div><b>הקראה</b> — לוחצים על המיקרופון בכותרת ואומרים <b>"פסיק"</b> אחרי כל מוצר, למשל: "נייר סופג פסיק 2 לחם פסיק קילו עגבניות". מילים בלי "פסיק" ביניהן נחשבות למוצר אחד. הכפתור מופיע רק בדפדפנים שתומכים בזיהוי דיבור.</div></div>
         <div class="help-item"><span class="help-icon">📂</span><div><b>עיון לפי קטגוריה</b> — תפריט ⋯ ← <b>עיון לפי קטגוריה</b>, בוחרים קטגוריה ולוחצים + ליד מוצר.</div></div>
         <div class="help-item"><span class="help-icon">📷</span><div><b>סריקת ברקוד</b> — תפריט ⋯ ← <b>סרוק ברקוד</b> ומכוונים את המצלמה למוצר. המוצר מוצג לאישור לפני ההוספה.</div></div>
       </div>
@@ -3989,9 +3989,62 @@ function parseVoiceText(text) {
     qtyN = null; qtyU = null;
   };
   const flush = () => { if (buf.length) { push(buf.join(' '), head.get(buf[0])); buf = []; } };
+  const qtyOf = word => {
+    const bare = /^ו\d/.test(word) ? word.slice(1) : word.replace(/^ו(?=.{2,})/, '');
+    return /^\d+([.,]\d+)?$/.test(bare) ? parseFloat(bare.replace(',', '.')) : VOICE_NUM[bare];
+  };
+  const unitOf = word => VOICE_UNIT[word] || VOICE_UNIT[word.replace(/^ו(?=.{2,})/, '')];
 
-  // Commas / periods are explicit separators
   text = text.replace(/׳/g, "'").replace(/״/g, '"');
+  // The spoken word "פסיק" is an explicit separator, like a typed comma
+  text = text.replace(/(^|\s)ו?פסיק(?=[\s.,!?;]|$)[.!?;]?/g, ',');
+  // "\n" marks a pause between recognition results (see startVoiceListen).
+  // A pause is never a separator: "נייר ... סופג" is still one product.
+  text = text.replace(/\n/g, ' ');
+  const commaMode = text.includes(',');
+
+  if (commaMode) {
+    // Comma mode: everything between two commas is ONE product ("נייר סופג").
+    // Only a leading quantity/unit and filler words are peeled off; a word
+    // starting with ו that is a known product still starts a new item
+    // ("עגבניות וביצים").
+    text = text.replace(/[.!?;]/g, ',');
+    for (const chunk of text.split(',')) {
+      const w = chunk.trim().split(/\s+/).filter(Boolean);
+      while (w.length) {
+        const n = qtyOf(w[0]);
+        if (n === 0.5 && w[0] === 'וחצי' && qtyN) { qtyN += 0.5; w.shift(); continue; }
+        if (n) { qtyN = n; w.shift(); continue; }
+        if (unitOf(w[0])) { qtyU = unitOf(w[0]); if (!qtyN) qtyN = 1; w.shift(); continue; }
+        if (VOICE_FILLER.has(w[0])) { w.shift(); continue; }
+        break;
+      }
+      if (w.length > 1 && (qtyOf(w[w.length - 1]) || unitOf(w[w.length - 1]))) { // "עגבניות 2 קילו"
+        while (w.length > 1) {
+          const last = w[w.length - 1], n = qtyOf(last), u = unitOf(last);
+          if (u) { qtyU = u; w.pop(); } else if (n) { qtyN = n; w.pop(); } else break;
+        }
+        if (qtyU && !qtyN) qtyN = 1;
+      }
+      if (!w.length) { qtyN = null; qtyU = null; continue; }
+      w.forEach((word, i) => {
+        const sv = stripVav(word);
+        const known = prod.has(sv) || (head.has(sv) && sv.length > 2);
+        if (i > 0 && sv !== word && known) flushNamed();  // "עגבניות וביצים"
+        buf.push(!buf.length && sv !== word && known ? sv : word);  // "וחלב" -> "חלב"
+      });
+      flushNamed();
+    }
+    return out;
+  }
+  function flushNamed() {
+    if (!buf.length) return;
+    const name = buf.join(' ');
+    push(name, prod.get(name) || head.get(buf[0]));
+    buf = [];
+  }
+
+  // Free speech (no "פסיק"): split on known products, numbers and periods
   const chunks = text.replace(/[.!?;]/g, ',').split(',');
   for (const chunk of chunks) {
     const w = chunk.trim().split(/\s+/).filter(Boolean);
@@ -4058,10 +4111,10 @@ function startVoiceListen() {
     let interim = '';
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const t = e.results[i][0].transcript;
-      if (e.results[i].isFinal) _voiceFinal += ', ' + t; else interim += t;
+      if (e.results[i].isFinal) _voiceFinal += '\n' + t; else interim += t;  // \n = pause, never a separator
     }
     document.getElementById('voiceTranscript').textContent =
-      (_voiceFinal.replace(/^,\s*/, '') + ' ' + interim).trim();
+      (_voiceFinal.replace(/\s+/g, ' ') + ' ' + interim).trim();
   };
   rec.onerror = e => {
     errMsg = e.error === 'not-allowed' || e.error === 'service-not-allowed'
